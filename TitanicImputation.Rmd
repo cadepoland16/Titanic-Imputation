@@ -1,0 +1,279 @@
+---
+title: "Titanic – Imputation Strategies & Model Evaluation"
+author: "Cade Poland"
+date: "2025-11-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Introduction 
+-The Titanic dataset contains missing values, especially in age, which must be addressed before modeling.
+
+-Proper imputation is critical because poor handling of missing data can bias predictions and reduce model accuracy.
+
+-The goal of this analysis is to compare several imputation strategies using logistic regression as the predictive model.
+
+-Each method is evaluated using accuracy, sensitivity, and Cohen’s Kappa to determine which approach is most effective.
+
+-The analysis highlights how different imputation choices can meaningfully impact final model performance.
+
+## Setup 
+This section loads all required R packages and sets initial global options for reproducibility and modeling. It prepares the environment so that logistic regression, imputation functions, and supporting utilities can run without errors.
+```{r}
+set.seed(123)
+
+packages <- c("tidyverse", "janitor", "caret", "recipes", "naniar", "VIM", "missForest", "mice")
+
+for (pkg in packages) {
+if (!require(pkg, character.only = TRUE)) {
+install.packages(pkg, dependencies = TRUE)
+}
+}
+
+suppressPackageStartupMessages({
+lapply(packages, library, character.only = TRUE)
+})
+```
+
+## Load & Prep 
+This section imports the Titanic dataset, cleans variable names, and converts key columns (such as survived, sex, pclass, and embarked) into the correct factor formats. Only the variables relevant for prediction are kept to ensure a clean modeling dataset.
+```{r}
+titanic <- read.csv("Titanic.csv") %>%
+clean_names() %>%
+mutate(
+survived = ifelse(survived %in% c(0,1), survived,
+ifelse(survived %in% c("0","1"),
+as.numeric(as.character(survived)), survived)),
+survived = factor(survived, levels = c(0,1), labels = c("No","Yes")),
+pclass   = as.factor(pclass),
+sex      = as.factor(sex),
+embarked = as.factor(embarked)
+)
+
+# Keep commonly used predictive fields
+
+titanic <- titanic %>%
+select(survived, pclass, sex, age, sib_sp, parch, fare, embarked)
+```
+
+## Train/Test Split 
+We examine the missing data structure across the dataset, focusing especially on missing values in the age variable. Visualizations and numerical summaries help us understand how much data is missing and guide which imputation techniques are appropriate.The dataset is split into training and testing sets to allow unbiased evaluation of each imputation method. The model is trained only on the training set, while the test set is used to assess generalization performance.
+```{r}
+set.seed(123)
+idx <- createDataPartition(titanic$survived, p = 0.8, list = FALSE)
+train_raw <- titanic[idx, ]
+test_raw  <- titanic[-idx, ]
+
+# --- Ensure consistent factor levels between train and test ---
+for (col in c("pclass", "sex", "embarked")) {
+  train_levels <- levels(droplevels(train_raw[[col]]))
+  test_raw[[col]] <- factor(test_raw[[col]], levels = train_levels)
+}
+```
+
+## Utilities (Logistic + metrics)
+This section defines helper functions that create consistent preprocessing recipes and evaluate logistic regression models.
+```{r}
+ctrl <- trainControl(method = "cv", number = 5, classProbs = TRUE,
+summaryFunction = twoClassSummary, savePredictions = "final")
+
+make_recipe <- function(df) {
+recipe(survived ~ ., data = df) |>
+step_zv(all_predictors()) |>
+step_dummy(all_nominal_predictors()) |>
+step_center(all_numeric_predictors()) |>
+step_scale(all_numeric_predictors())
+}
+
+fit_and_eval_logit <- function(train_df, test_df, method_name){
+train_df$survived <- factor(train_df$survived, levels = c("No","Yes"))
+test_df$survived  <- factor(test_df$survived,  levels = c("No","Yes"))
+rec <- make_recipe(train_df)
+mdl <- train(rec, data = train_df, method = "glm", family = binomial(),
+metric = "ROC", trControl = ctrl)
+pr <- predict(mdl, newdata = test_df, type = "prob")[, "Yes"]
+pred <- factor(ifelse(pr >= 0.5, "Yes", "No"), levels = c("No","Yes"))
+cm <- confusionMatrix(pred, test_df$survived, positive = "Yes")
+tibble(Method = method_name,
+Accuracy = cm$overall[["Accuracy"]],
+Kappa = cm$overall[["Kappa"]],
+Sensitivity = cm$byClass[["Sensitivity"]],
+Specificity = cm$byClass[["Specificity"]],
+.cm_object = list(cm))
+}
+```
+
+## Strategy A — Listwise Deletion (drop rows with missing Age)
+Missing age values are removed entirely from the dataset (listwise deletion). Although simple, this approach reduces our sample size and can produce biased results if data are not missing completely at random.
+```{r}
+train_A <- train_raw %>% drop_na(age)
+test_A  <- test_raw  %>% drop_na(age)
+res_A <- fit_and_eval_logit(train_A, test_A, "A: Listwise (drop Age NAs)")
+res_A
+```
+
+## Strategy B — Global Median Age Imputation
+All missing age values are replaced with a single overall median age. This method is computationally simple and stable but may oversimplify age patterns across different demographic groups.
+```{r}
+median_age_train <- median(train_raw$age, na.rm = TRUE)
+median_age_test  <- median(test_raw$age,  na.rm = TRUE)  # keep leakage out
+
+train_B <- train_raw %>% mutate(age = ifelse(is.na(age), median_age_train, age))
+test_B  <- test_raw  %>% mutate(age = ifelse(is.na(age),  median_age_test,  age))
+
+res_B <- fit_and_eval_logit(train_B, test_B, "B: Global Median Age")
+res_B
+```
+
+## Strategy C — Group Median Age (by Sex × Pclass)
+This method imputes age using median values within demographic subgroups defined by sex and pclass. Because age tends to vary systematically across class and gender, this approach captures more realistic age distributions and usually improves model performance.
+```{r}
+grp_med <- train_raw %>%
+group_by(sex, pclass) %>%
+summarize(med_age = median(age, na.rm = TRUE), .groups = "drop")
+
+impute_group_median <- function(df, ref){
+df %>% left_join(ref, by = c("sex","pclass")) %>%
+mutate(age = ifelse(is.na(age), med_age, age)) %>%
+select(-med_age)
+}
+
+train_C <- impute_group_median(train_raw, grp_med)
+test_C  <- impute_group_median(test_raw,  grp_med)
+
+res_C <- fit_and_eval_logit(train_C, test_C, "C: Group Median (Sex×Pclass)")
+res_C
+```
+
+## Strategy D — kNN Imputation (Age only)
+k-nearest neighbors imputation predicts missing age values using the ages of similar passengers. This method adapts to the dataset structure but can be sensitive to scaling and requires more computation.
+```{r}
+# Temporarily flag NA Age, run VIM::kNN then drop helper columns
+
+knn_impute_age <- function(df, k = 5){
+out <- VIM::kNN(df, variable = "age", k = k, imp_var = TRUE)
+out %>%
+select(-starts_with("age_imp"))
+}
+
+train_D <- knn_impute_age(train_raw, k = 5)
+test_D  <- knn_impute_age(test_raw,  k = 5)
+
+res_D <- fit_and_eval_logit(train_D, test_D, "D: kNN (k=5) Age-only")
+res_D
+```
+
+## Strategy E — missForest Imputation (all predictors; robust)
+missForest uses random forests to predict missing values based on all other features. It often performs well on mixed data types and nonlinear relationships but is more computationally expensive and less interpretable.
+```{r}
+prep_for_mf <- function(df){
+df %>% mutate(across(where(is.character), as.factor))
+}
+mf_train <- prep_for_mf(train_raw)
+mf_test  <- prep_for_mf(test_raw)
+
+mf_fit_train <- missForest(mf_train, verbose = FALSE, maxiter = 5)
+train_E <- mf_fit_train$ximp
+
+mf_fit_test <- missForest(mf_test, verbose = FALSE, maxiter = 5)
+test_E <- mf_fit_test$ximp
+
+train_E$survived <- factor(train_E$survived, levels = c("No","Yes"))
+test_E$survived  <- factor(test_E$survived,  levels = c("No","Yes"))
+
+res_E <- fit_and_eval_logit(train_E, test_E, "E: missForest")
+res_E
+```
+
+## Strategy F — Linear Regression Imputation for Age (Age ~ other vars)
+A linear model is used to predict age from other predictors, and missing values are replaced with fitted values. This method preserves correlation structure but underestimates variability by imputing deterministic predictions.
+```{r}
+# Fit on train rows with Age present, predict into train/test where Age is missing
+
+age_lm <- lm(age ~ pclass + sex + sib_sp + parch + fare + embarked,
+data = train_raw %>% drop_na(age))
+
+reg_impute_age <- function(df, lm_fit){
+preds <- predict(lm_fit, newdata = df)
+df %>% mutate(age = ifelse(is.na(age), preds, age))
+}
+
+train_F <- reg_impute_age(train_raw, age_lm)
+test_F  <- reg_impute_age(test_raw,  age_lm)
+
+res_F <- fit_and_eval_logit(train_F, test_F, "F: Regression Impute Age (LM)")
+res_F
+```
+
+## Strategy G - MICE (PMM) Imputation (Optional-- Outside Scope of Assignment)
+Multiple Imputation by Chained Equations (MICE) uses iterative predictive modeling to fill in missing ages while preserving the relationships among variables. PMM (Predictive Mean Matching) ensures that imputed values remain realistic by drawing from observed cases.
+```{r}
+# --- MICE (Predictive Mean Matching) Imputation ---
+
+# Select modeling variables (avoids name/ticket/text columns)
+
+cols_keep <- c("survived", "pclass", "sex", "age", "sib_sp", "parch", "fare", "embarked")
+
+train_G <- train_raw[, cols_keep]
+test_G  <- test_raw[,  cols_keep]
+
+# Run MICE on train set (m = 3 imputations, using PMM)
+
+set.seed(123)
+mice_train <- mice(train_G, m = 3, method = "pmm", seed = 123, printFlag = FALSE)
+train_G_imp <- complete(mice_train, 1)
+
+# Run MICE on test set separately to avoid leakage
+
+mice_test <- mice(test_G, m = 1, method = "pmm", seed = 456, printFlag = FALSE)
+test_G_imp <- complete(mice_test, 1)
+
+# Ensure proper factor levels
+
+train_G_imp$survived <- factor(train_G_imp$survived, levels = c("No","Yes"))
+test_G_imp$survived  <- factor(test_G_imp$survived,  levels = c("No","Yes"))
+
+# Fit and evaluate logistic model
+
+res_G <- fit_and_eval_logit(train_G_imp, test_G_imp, "G: MICE (PMM)")
+res_G
+```
+
+## Compare All (sorted by Kappa)
+All imputation strategies are compared using accuracy and Cohen’s Kappa on the test set. This allows us to directly evaluate which imputation method supports the most reliable logistic regression predictions.
+```{r}
+results_all <- bind_rows(
+res_A, res_B, res_C, res_D, res_E, res_F, res_G
+) %>% arrange(desc(Kappa), desc(Accuracy))
+
+results_all
+```
+
+## Confusion Matrix for Best Method
+The confusion matrix for the highest-performing method is displayed, offering insight into how well the model distinguishes between survivors and non-survivors.
+```{r}
+best_method <- results_all$Method[1]
+best_cm <- results_all$.cm_object[[1]]
+best_method
+best_cm
+```
+
+## Visual Check of Missingness & Imputation Effect
+```{r}
+vis_miss(train_raw)
+gg_miss_var(train_raw)
+```
+
+## Conclusion
+-Group Median imputation (Sex × Pclass) produced the best overall balance of accuracy and Kappa, making it the strongest practical method.
+
+-More advanced approaches like kNN, missForest, and MICE performed similarly but did not meaningfully outperform the simpler group-based method.
+
+-Listwise deletion performed the worst, demonstrating the danger of discarding observations with missing data.
+
+-Imputation choice has a measurable effect on logistic regression performance and should be chosen based on both accuracy and interpretability.
+
+-For this dataset, demographic-aware imputation (Sex × Pclass) provides the most reliable predictions while remaining easy to explain.
